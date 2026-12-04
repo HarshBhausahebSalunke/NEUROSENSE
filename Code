@@ -1,0 +1,1298 @@
+
+#include <WiFi.h>
+#include <WebServer.h>
+#include <Wire.h>
+
+// ---------------- WIFI SETTINGS ----------------
+
+const char* ssid = "NeuroSense";
+const char* password = "neuro123";
+
+WebServer server(80);
+
+// ---------------- SENSOR PINS ----------------
+
+const int flexPins[3] = {33, 36, 39};
+const int fsrPins[3]  = {34, 35, 32};
+
+const int buzzerPin = 25;
+
+#define MPU_ADDR 0x68
+
+// ---------------- EXERCISE SETTINGS ----------------
+
+enum Exercise {
+  NONE,
+  FLEXTRACK,
+  GRIPSENSE,
+  WRISTMOVE
+};
+
+Exercise currentExercise = NONE;
+
+int targetReps = 7;
+int currentReps = 0;
+
+float targetValue = 90.0;
+
+bool exerciseRunning = false;
+bool sessionComplete = false;
+
+// ---------------- SENSOR VALUES ----------------
+
+float flexAngle = 0;
+int gripPressure = 0;
+float wristAngle = 0;
+
+int flexStraight[3] = {570, 570, 570};
+int flexBent[3] = {1300, 1300, 1300};
+
+float previousFlexAngle = 0;
+bool flexBentState = false;
+
+bool gripPressed = false;
+bool wristActive = false;
+
+// Full-cycle tracking and session timing
+bool flexCycleStarted = false;
+bool flexTargetReached = false;
+unsigned long repetitionStartMillis = 0;
+unsigned long sessionStartMillis = 0;
+unsigned long totalRepetitionTimeMs = 0;
+unsigned long lastRepetitionTimeMs = 0;
+unsigned long fastestRepetitionTimeMs = 0;
+unsigned long slowestRepetitionTimeMs = 0;
+unsigned long completedSessionDurationMs = 0;
+
+float gyroZOffset = 0;
+unsigned long lastMPUTime = 0;
+
+// ---------------- SESSION DATA ----------------
+
+String lastExercise = "No session";
+int lastSessionReps = 0;
+float lastSessionValue = 0;
+
+// ---------------- WEBPAGE ----------------
+
+const char webpage[] PROGMEM = R"rawliteral(
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+
+<title>NeuroSense Dashboard</title>
+
+<style>
+
+* {
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+  font-family: 'Poppins', Arial, sans-serif;
+}
+
+body {
+  background: #f7f6ef;
+  color: #263b35;
+  padding: 22px;
+}
+
+.container {
+  max-width: 1250px;
+  margin: auto;
+}
+
+header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-bottom: 30px;
+}
+
+.logo {
+  font-size: 25px;
+  font-weight: 700;
+  color: #45685a;
+}
+
+.logo span {
+  color: #9aaf9e;
+}
+
+header a {
+  text-decoration: none;
+  color: #45685a;
+  font-weight: 600;
+}
+
+.welcome {
+  margin-bottom: 25px;
+}
+
+.welcome h1 {
+  font-size: 27px;
+  margin-bottom: 7px;
+}
+
+.welcome p {
+  color: #78867e;
+  font-size: 14px;
+}
+
+.status {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  background: #e5eee5;
+  color: #45685a;
+  padding: 8px 13px;
+  border-radius: 20px;
+  font-size: 12px;
+  margin-top: 15px;
+}
+
+.dot {
+  height: 8px;
+  width: 8px;
+  border-radius: 50%;
+  background: #719b79;
+}
+
+.section-title {
+  font-size: 18px;
+  margin: 25px 0 15px;
+}
+
+.exercise-grid {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 17px;
+}
+
+.card {
+  background: #fffefa;
+  border: 1px solid #e8e9df;
+  border-radius: 17px;
+  padding: 20px;
+  box-shadow: 0 4px 15px rgba(40,60,45,.035);
+}
+
+.card-top {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+}
+
+.exercise-icon {
+  width: 48px;
+  height: 48px;
+  border-radius: 14px;
+  background: #e8efe7;
+  display: grid;
+  place-items: center;
+  font-size: 23px;
+}
+
+.exercise-number {
+  color: #a1aaa2;
+  font-size: 12px;
+}
+
+.card h3 {
+  margin-top: 17px;
+  font-size: 18px;
+}
+
+.card p {
+  font-size: 12px;
+  color: #859087;
+  margin-top: 5px;
+  min-height: 30px;
+}
+
+.field {
+  margin-top: 17px;
+}
+
+.field label {
+  display: block;
+  font-size: 12px;
+  color: #66776d;
+  margin-bottom: 7px;
+}
+
+.field input {
+  width: 100%;
+  padding: 11px;
+  border: 1px solid #dfe5dc;
+  background: #fafbf7;
+  border-radius: 9px;
+  outline: none;
+  color: #344b40;
+  font-size: 14px;
+}
+
+.field input:focus,
+.field select:focus {
+  border-color: #7e9e88;
+}
+
+.field select {
+  width: 100%;
+  padding: 11px;
+  border: 1px solid #dfe5dc;
+  background: #fafbf7;
+  border-radius: 9px;
+  outline: none;
+  color: #344b40;
+  font-size: 14px;
+}
+
+.start-btn {
+  width: 100%;
+  padding: 12px;
+  border: none;
+  border-radius: 9px;
+  background: #557966;
+  color: white;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  margin-top: 18px;
+}
+
+.start-btn:hover {
+  background: #426652;
+}
+
+.stop-btn {
+  background: #b76d62;
+  margin-top: 10px;
+}
+
+.monitor {
+  background: #fffefa;
+  border: 1px solid #e8e9df;
+  border-radius: 17px;
+  padding: 22px;
+  margin-top: 25px;
+}
+
+.monitor-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 20px;
+}
+
+.monitor-header h2 {
+  font-size: 18px;
+}
+
+.live {
+  font-size: 11px;
+  background: #e7efe7;
+  color: #52765f;
+  padding: 6px 10px;
+  border-radius: 20px;
+}
+
+.monitor-grid {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 12px;
+}
+
+.metric {
+  background: #f5f6f0;
+  padding: 17px;
+  border-radius: 12px;
+}
+
+.metric label {
+  color: #879188;
+  font-size: 11px;
+}
+
+.metric h2 {
+  font-size: 25px;
+  margin-top: 9px;
+  color: #45685a;
+}
+
+.metric small {
+  color: #89948c;
+  font-size: 11px;
+}
+
+.progress {
+  height: 7px;
+  background: #e7eae2;
+  border-radius: 10px;
+  margin-top: 15px;
+  overflow: hidden;
+}
+
+.progress-bar {
+  height: 100%;
+  width: 0%;
+  background: #789b81;
+  transition: width .3s;
+}
+
+.message {
+  color: #78867e;
+  font-size: 12px;
+  margin-top: 17px;
+}
+
+.results {
+  background: #fffefa;
+  border: 1px solid #e5e9df;
+  padding: 25px;
+  border-radius: 18px;
+  margin-top: 24px;
+  box-shadow: 0 8px 24px rgba(40,60,45,.045);
+}
+
+.results-heading {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 14px;
+  margin-bottom: 18px;
+}
+
+.results-heading .section-title {
+  margin: 0;
+}
+
+.result-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  border-radius: 30px;
+  padding: 7px 11px;
+  background: #eaf2e9;
+  color: #4f755b;
+  font-size: 11px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+.result-status::before {
+  content: '';
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #719b79;
+}
+
+.results p {
+  color: #89948c;
+  font-size: 13px;
+  margin-top: 8px;
+}
+
+#resultExercise {
+  color: #344b40;
+  font-size: 19px;
+  margin-top: 2px;
+}
+
+.result-summary {
+  line-height: 1.85;
+  color: #66776d !important;
+  max-width: 950px;
+  margin-top: 11px !important;
+  font-size: 13px;
+}
+
+.result-data-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+  margin-top: 22px;
+}
+
+.result-data {
+  background: #f6f7f2;
+  border: 1px solid #edf0e8;
+  border-radius: 13px;
+  padding: 15px 16px;
+  min-width: 0;
+}
+
+.result-data span {
+  display: block;
+  color: #879188;
+  font-size: 11px;
+  line-height: 1.4;
+  margin-bottom: 9px;
+}
+
+.result-data strong {
+  display: block;
+  color: #45685a;
+  font-size: 20px;
+  line-height: 1.2;
+  overflow-wrap: anywhere;
+}
+
+.result-data:first-child {
+  background: #edf3eb;
+  border-color: #dce8dc;
+}
+
+.result-data:first-child strong {
+  font-size: 23px;
+}
+
+@media(max-width: 650px) {
+  .results {
+    padding: 18px;
+  }
+  .result-data-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media(max-width: 380px) {
+  .result-data-grid {
+    grid-template-columns: 1fr;
+  }
+  .results-heading {
+    flex-direction: column;
+  }
+}
+
+footer {
+  text-align: center;
+  color: #a0aaa2;
+  font-size: 11px;
+  margin: 30px 0 10px;
+}
+
+@media(max-width: 850px) {
+  .exercise-grid {
+    grid-template-columns: repeat(2, 1fr);
+  }
+}
+
+@media(max-width: 560px) {
+  body {
+    padding: 15px;
+  }
+
+  .exercise-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .monitor-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .welcome h1 {
+    font-size: 23px;
+  }
+}
+
+</style>
+</head>
+
+<body>
+
+<div class="container">
+
+<header>
+  <div class="logo">Neuro<span>Sense.</span></div>
+  <a href="#results">Results</a>
+</header>
+
+<section class="welcome">
+  <h1>Rehabilitation Dashboard</h1>
+  <p>Monitor movement, track repetitions and follow your exercise progress.</p>
+
+  <div class="status">
+    <span class="dot"></span>
+    ESP32 dashboard
+  </div>
+</section>
+
+<h2 class="section-title">Exercise Modules</h2>
+
+<div class="exercise-grid">
+
+<!-- GRIPSENSE -->
+
+<div class="card">
+
+  <div class="card-top">
+    <div class="exercise-icon">✊</div>
+    <span class="exercise-number">01</span>
+  </div>
+
+  <h3>GripSense</h3>
+  <p>Grip pressure and release monitoring.</p>
+
+  <div class="field">
+    <label>Target repetitions</label>
+    <input type="number" id="gripReps" value="7" min="1">
+  </div>
+
+  <div class="field">
+    <label>Pressure level</label>
+    <select id="gripTarget">
+      <option value="500">Normal functional grip (500–1000)</option>
+      <option value="1000">Moderate grip force (1000–3000)</option>
+      <option value="3001">High grip force (above 3000)</option>
+    </select>
+  </div>
+
+  <button class="start-btn" onclick="startExercise('grip')">
+    Start GripSense
+  </button>
+
+</div>
+
+<!-- WRISTMOVE -->
+
+<div class="card">
+
+  <div class="card-top">
+    <div class="exercise-icon">↻</div>
+    <span class="exercise-number">02</span>
+  </div>
+
+  <h3>WristMove</h3>
+  <p>Wrist movement and angular displacement monitoring.</p>
+
+  <div class="field">
+    <label>Target repetitions</label>
+    <input type="number" id="wristReps" value="7" min="1">
+  </div>
+
+  <div class="field">
+    <label>Target angle (degrees)</label>
+    <input type="number" id="wristTarget" value="20" min="1">
+  </div>
+
+  <button class="start-btn" onclick="startExercise('wrist')">
+    Start WristMove
+  </button>
+
+</div>
+
+<!-- FLEXTRACK -->
+
+<div class="card">
+
+  <div class="card-top">
+    <div class="exercise-icon">☝</div>
+    <span class="exercise-number">03</span>
+  </div>
+
+  <h3>FlexTrack</h3>
+  <p>Finger flexion and extension monitoring.</p>
+
+  <div class="field">
+    <label>Target repetitions</label>
+    <input type="number" id="flexReps" value="7" min="1">
+  </div>
+
+  <button class="start-btn" onclick="startExercise('flex')">
+    Start FlexTrack
+  </button>
+
+</div>
+
+</div>
+
+<!-- MONITORING -->
+
+<section class="monitor">
+
+  <div class="monitor-header">
+    <h2>Live Monitoring</h2>
+    <span class="live">LIVE DATA</span>
+  </div>
+
+  <div class="monitor-grid">
+
+    <div class="metric">
+      <label>FlexTrack angle</label>
+      <h2 id="flexValue">0°</h2>
+      <small>Finger bending</small>
+    </div>
+
+    <div class="metric">
+      <label>GripSense pressure</label>
+      <h2 id="gripValue">0</h2>
+      <small>ADC reading</small>
+    </div>
+
+    <div class="metric">
+      <label>WristMove angle</label>
+      <h2 id="wristValue">0°</h2>
+      <small>Gyroscope integration</small>
+    </div>
+
+  </div>
+
+  <div class="metric" style="margin-top:13px">
+    <label>Exercise repetitions</label>
+    <h2 id="repValue">0 / 0</h2>
+
+    <div class="progress">
+      <div class="progress-bar" id="progressBar"></div>
+    </div>
+  </div>
+
+  <div class="monitor-grid" style="margin-top:13px">
+    <div class="metric">
+      <label>Session elapsed time</label>
+      <h2 id="sessionTime">00:00.0</h2>
+      <small>Current session duration</small>
+    </div>
+    <div class="metric">
+      <label>Average repetition time</label>
+      <h2 id="averageRepTime">--</h2>
+      <small>Time per completed cycle</small>
+    </div>
+    <div class="metric">
+      <label>Last repetition time</label>
+      <h2 id="lastRepTime">--</h2>
+      <small>Most recent complete cycle</small>
+    </div>
+  </div>
+
+  <p class="message" id="statusMessage">
+    Select an exercise to begin monitoring.
+  </p>
+
+  <button class="start-btn stop-btn" onclick="stopExercise()">
+    Stop Exercise
+  </button>
+
+</section>
+
+<!-- RESULTS -->
+
+<section class="results" id="results">
+  <div class="results-heading">
+    <h2 class="section-title">Session Results</h2>
+    <span class="result-status" id="resultBadge">Awaiting session</span>
+  </div>
+
+  <h3 id="resultExercise">Your session summary</h3>
+  <p class="result-summary" id="resultDetails">
+    Complete an exercise to generate your session report. Your movement
+    performance, session duration and repetition timings will be summarised here.
+  </p>
+
+  <div class="result-data-grid" id="resultMetrics">
+    <div class="result-data">
+      <span>Completed repetitions</span>
+      <strong>--</strong>
+    </div>
+    <div class="result-data">
+      <span>Session duration</span>
+      <strong>--</strong>
+    </div>
+    <div class="result-data">
+      <span>Average per repetition</span>
+      <strong>--</strong>
+    </div>
+    <div class="result-data">
+      <span>Fastest repetition</span>
+      <strong>--</strong>
+    </div>
+    <div class="result-data">
+      <span>Longest repetition</span>
+      <strong>--</strong>
+    </div>
+    <div class="result-data">
+      <span>Completion rate</span>
+      <strong>--</strong>
+    </div>
+  </div>
+</section>
+
+<footer>
+  NeuroSense | Wearable Rehabilitation Monitoring System
+</footer>
+
+</div>
+
+<script>
+
+async function startExercise(mode) {
+
+  let reps, target;
+
+  if(mode === 'flex') {
+    reps = document.getElementById('flexReps').value;
+    target = 90; // Fixed full-range flexion target; no angle input is required.
+  }
+
+  if(mode === 'grip') {
+    reps = document.getElementById('gripReps').value;
+    target = document.getElementById('gripTarget').value;
+  }
+
+  if(mode === 'wrist') {
+    reps = document.getElementById('wristReps').value;
+    target = document.getElementById('wristTarget').value;
+  }
+
+  if(!reps || !target || Number(reps) < 1 || Number(target) <= 0) {
+    alert('Please enter valid exercise settings.');
+    return;
+  }
+
+  try {
+    const response = await fetch(
+      `/api/start?mode=mode&reps={reps}&target=${target}`
+    );
+
+    const data = await response.json();
+
+    document.getElementById('statusMessage').innerText =
+      data.message || 'Exercise started';
+
+    if(response.ok) {
+      browserSessionStartedAt = new Date();
+      lastShownCompletion = false;
+      document.getElementById('resultExercise').innerText = 'Session in progress';
+      document.getElementById('resultBadge').innerText = 'In progress';
+      document.getElementById('resultDetails').innerText =
+        'Your session is underway. The performance summary will be generated after the target repetitions are completed.';
+    }
+
+  } catch(error) {
+    document.getElementById('statusMessage').innerText =
+      'Unable to connect to ESP32.';
+  }
+}
+
+async function stopExercise() {
+
+  try {
+    const response = await fetch('/api/stop');
+    const data = await response.json();
+
+    document.getElementById('statusMessage').innerText =
+      data.message || 'Exercise stopped';
+
+  } catch(error) {
+    document.getElementById('statusMessage').innerText =
+      'Unable to connect to ESP32.';
+  }
+}
+
+function formatDuration(ms) {
+  const totalSeconds = Math.floor(ms / 1000);
+  const minutes = Math.floor(totalSeconds / 60);
+  const seconds = totalSeconds % 60;
+  const tenths = Math.floor((ms % 1000) / 100);
+  return `String(minutes).padStart(2,'0'):{String(seconds).padStart(2, '0')}.${tenths}`;
+}
+
+let lastShownCompletion = false;
+let browserSessionStartedAt = null;
+
+async function updateDashboard() {
+
+  try {
+
+    const response = await fetch('/api/status');
+    const data = await response.json();
+
+    document.getElementById('flexValue').innerText =
+      data.flex.toFixed(1) + '°';
+
+    document.getElementById('gripValue').innerText =
+      data.grip;
+
+    document.getElementById('wristValue').innerText =
+      data.wrist.toFixed(1) + '°';
+
+    document.getElementById('repValue').innerText =
+      data.reps + ' / ' + data.targetReps;
+
+    document.getElementById('sessionTime').innerText =
+      formatDuration(data.sessionDurationMs || 0);
+    document.getElementById('averageRepTime').innerText =
+      data.reps > 0 ? formatDuration(data.averageRepMs || 0) : '--';
+    document.getElementById('lastRepTime').innerText =
+      data.reps > 0 ? formatDuration(data.lastRepMs || 0) : '--';
+
+    let percentage = data.targetReps > 0
+      ? (data.reps / data.targetReps) * 100
+      : 0;
+
+    document.getElementById('progressBar').style.width =
+      Math.min(percentage, 100) + '%';
+
+    document.getElementById('statusMessage').innerText =
+      data.message;
+
+    if(data.complete && !lastShownCompletion) {
+      const completedAt = new Date();
+      const startedAt = browserSessionStartedAt || completedAt;
+      const timeOptions = { hour: '2-digit', minute: '2-digit', second: '2-digit' };
+      const startLabel = startedAt.toLocaleTimeString([], timeOptions);
+      const endLabel = completedAt.toLocaleTimeString([], timeOptions);
+
+      const totalTime = formatDuration(data.sessionDurationMs || 0);
+      const averageTime = formatDuration(data.averageRepMs || 0);
+      const fastestTime = formatDuration(data.fastestRepMs || 0);
+      const slowestTime = formatDuration(data.slowestRepMs || 0);
+
+      let exerciseSummary = '';
+      if(data.exercise === 'FlexTrack') {
+        exerciseSummary = 'The FlexTrack session monitored repeated finger flexion followed by a return to the extended position. A repetition was counted only after the selected full-range movement was completed. ';
+      } else if(data.exercise === 'GripSense') {
+        exerciseSummary = 'The GripSense session monitored grip application and release using the selected grip-force category and the combined index and middle finger sensor readings. ';
+      } else {
+        exerciseSummary = 'The WristMove session monitored wrist movement to the configured angular target followed by a return towards the neutral position. ';
+      }
+
+      const completionRate = data.targetReps > 0
+        ? Math.round((data.reps / data.targetReps) * 100)
+        : 0;
+
+      document.getElementById('resultExercise').innerText =
+        data.exercise + ' | Session completed';
+      document.getElementById('resultBadge').innerText = 'Completed';
+
+      document.getElementById('resultMetrics').innerHTML =
+        '<div class="result-data"><span>Completed repetitions</span><strong>' +
+          data.reps + ' / ' + data.targetReps + '</strong></div>' +
+        '<div class="result-data"><span>Session duration</span><strong>' +
+          totalTime + '</strong></div>' +
+        '<div class="result-data"><span>Average per repetition</span><strong>' +
+          averageTime + '</strong></div>' +
+        '<div class="result-data"><span>Fastest repetition</span><strong>' +
+          fastestTime + '</strong></div>' +
+        '<div class="result-data"><span>Longest repetition</span><strong>' +
+          slowestTime + '</strong></div>' +
+        '<div class="result-data"><span>Completion rate</span><strong>' +
+          completionRate + '%</strong></div>';
+
+      lastShownCompletion = true;
+    }
+
+    if(!data.complete) {
+      lastShownCompletion = false;
+    }
+
+  } catch(error) {
+    document.getElementById('statusMessage').innerText =
+      'Waiting for ESP32 connection...';
+  }
+}
+
+setInterval(updateDashboard, 500);
+updateDashboard();
+
+</script>
+
+</body>
+</html>
+)rawliteral";
+
+// ---------------- BUZZER ----------------
+
+void beep(int duration = 100) {
+  // Short repetition acknowledgement.
+  tone(buzzerPin, 1800, duration);
+  delay(duration + 10);
+  noTone(buzzerPin);
+}
+
+void playCompletionFanfare() {
+  // Original celebratory space-adventure fanfare (not the Star Wars melody).
+  const int notes[] = {784, 988, 1175, 1568, 1397, 1568, 1760, 2093};
+  const int durations[] = {180, 180, 180, 360, 180, 180, 180, 550};
+
+  for (int i = 0; i < 8; i++) {
+    tone(buzzerPin, notes[i], durations[i]);
+    delay(durations[i] + 35);
+  }
+  noTone(buzzerPin);
+}
+
+// ---------------- MPU6050 ----------------
+
+void initialiseMPU() {
+  Wire.begin(21, 22);
+
+  Wire.beginTransmission(MPU_ADDR);
+  Wire.write(0x6B);
+  Wire.write(0);
+  Wire.endTransmission(true);
+}
+
+float readGyroZ() {
+
+  Wire.beginTransmission(MPU_ADDR);
+  Wire.write(0x47);
+  Wire.endTransmission(false);
+
+  Wire.requestFrom(MPU_ADDR, 2, true);
+
+  if(Wire.available() < 2) return 0;
+
+  int16_t raw = (Wire.read() << 8) | Wire.read();
+
+  return raw / 131.0;
+}
+
+void calibrateGyro() {
+
+  float total = 0;
+
+  for(int i = 0; i < 200; i++) {
+    total += readGyroZ();
+    delay(5);
+  }
+
+  gyroZOffset = total / 200.0;
+  wristAngle = 0;
+  lastMPUTime = millis();
+}
+
+void updateWrist() {
+
+  float rate = readGyroZ() - gyroZOffset;
+
+  unsigned long now = millis();
+
+  float dt = (now - lastMPUTime) / 1000.0;
+
+  lastMPUTime = now;
+
+  if(dt > 0 && dt < 0.2) {
+    wristAngle += rate * dt;
+  }
+}
+
+// ---------------- FLEX SENSOR ----------------
+
+int readMiddleFlexADC() {
+  // FlexTrack reference: middle-finger flex sensor only.
+  return analogRead(flexPins[1]);
+}
+
+float readFlexAngle() {
+  // Calibrated from the supplied flex-sensor reference:
+  // 570 ADC = 0 degrees and 1300 ADC = 90 degrees.
+  // FlexTrack uses a fixed 90-degree target (approximately 1300 ADC).
+  int adc = readMiddleFlexADC();
+  adc = constrain(adc, 570, 1300);
+  return (adc - 570) * (90.0 / 730.0);
+}
+
+// ---------------- FSR SENSOR ----------------
+
+int readGripPressure() {
+  // Combined index and middle FSR readings.
+  int indexReading = analogRead(fsrPins[0]);
+  int middleReading = analogRead(fsrPins[1]);
+  return (indexReading + middleReading) / 2;
+}
+
+// ---------------- EXERCISE CONTROL ----------------
+
+void recordRepetition() {
+  unsigned long now = millis();
+  lastRepetitionTimeMs = now - repetitionStartMillis;
+
+  totalRepetitionTimeMs += lastRepetitionTimeMs;
+  if(currentReps == 0 || lastRepetitionTimeMs < fastestRepetitionTimeMs) {
+    fastestRepetitionTimeMs = lastRepetitionTimeMs;
+  }
+  if(lastRepetitionTimeMs > slowestRepetitionTimeMs) {
+    slowestRepetitionTimeMs = lastRepetitionTimeMs;
+  }
+
+  currentReps++;
+  beep();
+
+  if(currentReps >= targetReps) {
+    finishExercise();
+  }
+}
+
+void finishExercise() {
+
+  exerciseRunning = false;
+  sessionComplete = true;
+
+  lastSessionReps = currentReps;
+  lastSessionValue = targetValue;
+  completedSessionDurationMs = millis() - sessionStartMillis;
+
+  if(currentExercise == FLEXTRACK)
+    lastExercise = "FlexTrack";
+
+  if(currentExercise == GRIPSENSE)
+    lastExercise = "GripSense";
+
+  if(currentExercise == WRISTMOVE)
+    lastExercise = "WristMove";
+
+  playCompletionFanfare();
+}
+
+void startExercise() {
+
+  if(exerciseRunning) {
+    server.send(409, "application/json",
+      "{\"message\":\"An exercise is already running.\"}");
+    return;
+  }
+
+  String mode = server.arg("mode");
+
+  targetReps = constrain(server.arg("reps").toInt(), 1, 100);
+  targetValue = server.arg("target").toFloat();
+
+  // FlexTrack always uses the fixed 90-degree full-range target.
+  if(mode == "flex") {
+    targetValue = 90.0;
+  }
+
+  if(targetValue <= 0) {
+    server.send(400, "application/json",
+      "{\"message\":\"Invalid target value.\"}");
+    return;
+  }
+
+  currentReps = 0;
+  sessionComplete = false;
+
+  flexBentState = false;
+  gripPressed = false;
+  wristActive = false;
+  flexCycleStarted = false;
+  flexTargetReached = false;
+
+  repetitionStartMillis = 0;
+  sessionStartMillis = millis();
+  totalRepetitionTimeMs = 0;
+  lastRepetitionTimeMs = 0;
+  fastestRepetitionTimeMs = 0;
+  slowestRepetitionTimeMs = 0;
+  completedSessionDurationMs = 0;
+
+  if(mode == "flex") {
+    currentExercise = FLEXTRACK;
+  }
+  else if(mode == "grip") {
+    currentExercise = GRIPSENSE;
+  }
+  else if(mode == "wrist") {
+    currentExercise = WRISTMOVE;
+    calibrateGyro();
+  }
+  else {
+    server.send(400, "application/json",
+      "{\"message\":\"Invalid exercise.\"}");
+    return;
+  }
+
+  exerciseRunning = true;
+
+  beep();
+
+  server.send(200, "application/json",
+    "{\"message\":\"Exercise started successfully.\"}");
+}
+
+void stopExercise() {
+
+  exerciseRunning = false;
+
+  server.send(200, "application/json",
+    "{\"message\":\"Exercise stopped.\"}");
+}
+
+// ---------------- SENSOR PROCESSING ----------------
+
+void processExercise() {
+
+  flexAngle = readFlexAngle();
+  gripPressure = readGripPressure();
+
+  if(currentExercise == WRISTMOVE) {
+    updateWrist();
+  }
+
+  if(!exerciseRunning) return;
+
+  // FLEXTRACK: one repetition = flexion to target + return to extension.
+
+  if(currentExercise == FLEXTRACK) {
+    const float extensionReturnAngle = 5.0;
+
+    // Start timing once the finger leaves the extended position.
+    if(!flexCycleStarted && flexAngle > extensionReturnAngle) {
+      flexCycleStarted = true;
+      flexTargetReached = false;
+      repetitionStartMillis = millis();
+    }
+
+    // The selected flexion target must be reached before a rep can count.
+    if(flexCycleStarted && flexAngle >= targetValue) {
+      flexTargetReached = true;
+    }
+
+    // Count only after the finger returns to the extended position.
+    if(flexCycleStarted && flexTargetReached &&
+       flexAngle <= extensionReturnAngle) {
+      flexCycleStarted = false;
+      flexTargetReached = false;
+      recordRepetition();
+    }
+  }
+
+  // GRIPSENSE
+
+  if(currentExercise == GRIPSENSE) {
+
+    if(gripPressure >= targetValue && !gripPressed) {
+      gripPressed = true;
+      repetitionStartMillis = millis();
+    }
+
+    if(gripPressure < 100 && gripPressed) {
+      gripPressed = false;
+      recordRepetition();
+    }
+  }
+
+  // WRISTMOVE
+
+  if(currentExercise == WRISTMOVE) {
+
+    if(abs(wristAngle) >= targetValue && !wristActive) {
+      wristActive = true;
+      repetitionStartMillis = millis();
+    }
+
+    if(abs(wristAngle) < 5 && wristActive) {
+      wristActive = false;
+      recordRepetition();
+    }
+  }
+}
+
+// ---------------- STATUS API ----------------
+
+void sendStatus() {
+
+  String exerciseName = "None";
+
+  if(currentExercise == FLEXTRACK)
+    exerciseName = "FlexTrack";
+
+  if(currentExercise == GRIPSENSE)
+    exerciseName = "GripSense";
+
+  if(currentExercise == WRISTMOVE)
+    exerciseName = "WristMove";
+
+  String message = "Select an exercise to begin.";
+
+  if(exerciseRunning)
+    message = "Exercise in progress.";
+
+  if(sessionComplete)
+    message = "Exercise completed successfully.";
+
+  String json = "{";
+
+  json += "\"flex\":" + String(flexAngle, 1) + ",";
+  json += "\"grip\":" + String(gripPressure) + ",";
+  json += "\"wrist\":" + String(wristAngle, 1) + ",";
+  json += "\"reps\":" + String(currentReps) + ",";
+  json += "\"targetReps\":" + String(targetReps) + ",";
+  json += "\"running\":" + String(exerciseRunning ? "true" : "false") + ",";
+  unsigned long elapsedSessionMs = sessionComplete
+    ? completedSessionDurationMs
+    : (exerciseRunning ? millis() - sessionStartMillis : 0);
+
+  unsigned long averageRepMs = currentReps > 0
+    ? totalRepetitionTimeMs / currentReps
+    : 0;
+
+  json += "\"complete\":" + String(sessionComplete ? "true" : "false") + ",";
+  json += "\"exercise\":\"" + exerciseName + "\",";
+  json += "\"sessionDurationMs\":" + String(elapsedSessionMs) + ",";
+  json += "\"averageRepMs\":" + String(averageRepMs) + ",";
+  json += "\"lastRepMs\":" + String(lastRepetitionTimeMs) + ",";
+  json += "\"fastestRepMs\":" + String(fastestRepetitionTimeMs) + ",";
+  json += "\"slowestRepMs\":" + String(slowestRepetitionTimeMs) + ",";
+  json += "\"message\":\"" + message + "\"";
+
+  json += "}";
+
+  server.send(200, "application/json", json);
+}
+
+// ---------------- SETUP ----------------
+
+void setup() {
+
+  Serial.begin(115200);
+
+  pinMode(buzzerPin, OUTPUT);
+  digitalWrite(buzzerPin, LOW);
+
+  analogReadResolution(12);
+
+  for(int i = 0; i < 3; i++) {
+    pinMode(flexPins[i], INPUT);
+    pinMode(fsrPins[i], INPUT);
+  }
+
+  initialiseMPU();
+
+  WiFi.mode(WIFI_AP);
+  WiFi.softAP(ssid, password);
+
+  Serial.println();
+  Serial.println("NeuroSense Wi-Fi started");
+  Serial.print("IP address: ");
+  Serial.println(WiFi.softAPIP());
+
+  server.on("/", []() {
+    server.send_P(200, "text/html", webpage);
+  });
+
+  server.on("/api/start", startExercise);
+
+  server.on("/api/stop", stopExercise);
+
+  server.on("/api/status", sendStatus);
+
+  server.begin();
+
+}
+
+// ---------------- MAIN LOOP ----------------
+
+void loop() {
+
+  server.handleClient();
+
+  processExercise();
+
+  delay(10);
+
+}
